@@ -117,9 +117,47 @@ Both sides are unbounded. A row here can match many rows there, *and vice versa*
 
 Other examples: products and orders (an order has many products; a product appears in many orders), tags and articles, actors and films, users and the groups they belong to.
 
-### How it's built
+### Why neither table can hold the link
 
-A relational database has **no direct many-to-many**. You can't put a single FK on either side — `students.course_id` could only ever name one course. The solution is a third table, the **junction table** (also called a join table, associative table, link table, or bridge table), holding one row per pairing.
+A relational database has **no direct many-to-many**. Every way of forcing it onto one of the two tables breaks:
+
+- **One FK column** — `students.course_id`? It holds exactly one value, so a student could be in only one course. `courses.student_id` has the mirror problem.
+- **Several FK columns** — `course_id_1`, `course_id_2`, `course_id_3`? You've hard-capped how many courses a student can take, wasted columns on students who take fewer, and turned "who is in course 205?" into a search across every numbered column.
+- **A list in one column** — `courses = '101,102,205'`? The database can no longer check that those course IDs exist, can't index them, and can't join on them. That's the 1NF violation from [Normalization](/database-learning-page/topics/02-normalization/).
+
+### The junction table
+
+The fix is a **third table** — the *junction table* (also called a join table, associative table, link table, or bridge table) — whose **rows are the pairings themselves**. One student in three courses is three rows. One course with 200 students is 200 rows. Nothing is capped, and each pairing is a real row you can constrain, index, and hang data off.
+
+Here is the whole relationship as data. Two small parent tables:
+
+**`students`**
+
+| student_id | name |
+| --- | --- |
+| 7 | Ada |
+| 8 | Grace |
+
+**`courses`**
+
+| course_id | title |
+| --- | --- |
+| 101 | Databases |
+| 205 | Compilers |
+
+**`enrollments`** — the junction table, one row per student–course pairing:
+
+| student_id | course_id | grade | enrolled_at |
+| --- | --- | --- | --- |
+| 7 | 101 | A | 2026-01-15 |
+| 7 | 205 | B+ | 2026-01-16 |
+| 8 | 101 | A- | 2026-01-15 |
+
+Read it a row at a time: Ada (7) is in Databases *and* Compilers; Grace (8) is in Databases; Databases (101) has two students. The many-to-many lives **entirely** in this table — `students` and `courses` are never touched as enrolments come and go.
+
+The same shape turns up everywhere once you learn to see it: `order_items(order_id, product_id, quantity)` pairs orders with products, `role_permissions(role_id, permission_id)` pairs roles with permissions, `article_tags(article_id, tag_id)` pairs articles with tags.
+
+### How it's built
 
 ```sql
 CREATE TABLE enrollments (
@@ -133,9 +171,35 @@ CREATE TABLE enrollments (
 
 Three things are doing the work here:
 
-1. **Two foreign keys**, one to each side. The junction table has a plain one-to-many relationship with `students` and another with `courses` — so a many-to-many is really just *two one-to-many relationships back to back*.
-2. **A composite primary key** `(student_id, course_id)`. It guarantees a given student–course pair appears at most once (no accidental double-enrolment) and indexes lookups by student.
-3. **Room for relationship attributes.** `grade` and `enrolled_at` describe the *pairing*, not the student and not the course, so this is the only table where they can live.
+1. **Two foreign keys**, one to each side. The junction table has a plain one-to-many relationship with `students` and another with `courses` — so a many-to-many is really just *two one-to-many relationships back to back*, meeting in the middle.
+2. **A composite primary key** `(student_id, course_id)`. It guarantees a given student–course pair appears at most once (no accidental double-enrolment) and, because `student_id` is the leading column, it also indexes "which courses does student 7 have?".
+3. **Room for relationship attributes.** `grade` and `enrolled_at` describe the *pairing* — not the student, not the course — so this is the only table where they can live.
+
+### Adding and removing pairings
+
+Every relationship change is a one-row `INSERT` or `DELETE` on the junction table. The `students` and `courses` rows never change:
+
+```sql
+-- Ada enrols in Compilers
+INSERT INTO enrollments (student_id, course_id) VALUES (7, 205);
+
+-- Ada drops Databases
+DELETE FROM enrollments
+WHERE student_id = 7 AND course_id = 101;
+
+-- A cancelled course: remove every enrolment for it
+DELETE FROM enrollments WHERE course_id = 205;
+```
+
+### Composite key or surrogate key?
+
+The DDL above uses the natural composite key `(student_id, course_id)`. It indexes lookups *by student* but not *by course*, so add the mirror index for the other direction:
+
+```sql
+CREATE INDEX ON enrollments (course_id, student_id);
+```
+
+Some teams instead give the junction table its own `enrollment_id BIGINT PRIMARY KEY` plus a separate `UNIQUE (student_id, course_id)` constraint. That's worth doing when *another* table needs to point at a specific enrolment — say an `enrollment_payments` table — because a single-column foreign key is simpler to reference than a composite one.
 
 ### Querying it
 
