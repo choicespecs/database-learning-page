@@ -83,6 +83,35 @@ p {
   margin-bottom: var(--space-2);
 }
 
+.prose table {
+  width: 100%;
+  max-width: var(--max-width-prose);
+  border-collapse: collapse;
+  margin: var(--space-6) 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  display: block;
+  overflow-x: auto;
+}
+
+.prose thead th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--color-text);
+  border-bottom: 2px solid var(--color-border);
+}
+
+.prose th,
+.prose td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+}
+
+.prose tbody tr:last-child td {
+  border-bottom: none;
+}
+
 a {
   color: var(--color-accent);
   text-decoration: none;

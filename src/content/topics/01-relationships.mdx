@@ -1,0 +1,186 @@
+---
+title: "Relationships"
+category: "fundamentals"
+order: 1
+summary: "How rows in one table connect to rows in another — one-to-one, one-to-many, and many-to-many — and the foreign keys and junction tables that implement each."
+tags: ["relationships", "cardinality", "foreign-key", "junction-table", "schema-design"]
+---
+
+import Callout from "../../components/Callout.astro";
+import FigurePanel from "../../components/FigurePanel.astro";
+import RelationshipsDiagram from "../../components/diagrams/RelationshipsDiagram.tsx";
+
+A relational database splits data across many narrow tables (see [Normalization](/database-learning-page/topics/02-normalization/)). A *relationship* is how you reconnect them: a rule that says a row over here corresponds to one or more rows over there. Almost every schema question — "where does this column go?", "do I need another table?" — comes down to identifying the relationship correctly.
+
+The key property of a relationship is its **cardinality**: how many rows on each side are allowed to match. There are three shapes.
+
+<Callout variant="definition" title="Cardinality">
+The number of rows on one side of a relationship that can be associated with a single row on the other side. Written as *1:1*, *1:N* (one-to-many), or *M:N* (many-to-many). Deciding which one applies is done by asking two yes/no questions — one per direction.
+</Callout>
+
+<FigurePanel number={1} caption="The three relationship shapes and how each is wired up">
+  <RelationshipsDiagram client:visible />
+</FigurePanel>
+
+## The building block: a foreign key
+
+A **foreign key (FK)** is a column (or set of columns) in one table whose values must match a primary key in another table. It is the physical thing that implements a relationship. `orders.customer_id` holding the value `42` means "this order belongs to the customer whose `customer_id` is `42`". The database enforces that `42` actually exists in `customers` — you can't point at a customer who isn't there, and (with `ON DELETE RESTRICT`) you can't delete a customer who still has orders.
+
+Everything below is a question of **which table the foreign key goes on**, and **whether it needs a `UNIQUE` constraint**.
+
+---
+
+## One-to-many (1:N)
+
+The most common relationship by far. One row on the "one" side is referenced by any number of rows on the "many" side; each row on the many side points back to exactly one.
+
+> One **customer** has many **orders**. Each **order** was placed by exactly one **customer**.
+
+Other everyday examples: an author and their books, a country and its cities, a blog post and its comments, a user and their sessions.
+
+### How it's built
+
+The foreign key lives on the **many** side.
+
+```sql
+CREATE TABLE customers (
+  customer_id  BIGINT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  email        TEXT NOT NULL
+);
+
+CREATE TABLE orders (
+  order_id     BIGINT PRIMARY KEY,
+  customer_id  BIGINT NOT NULL REFERENCES customers(customer_id),
+  total        NUMERIC(10,2) NOT NULL,
+  placed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+The `customers` table stores *nothing* about orders. It's tempting to imagine a `customers.order_ids` column holding a list — resist it. A list in one column can't be indexed, can't be constrained by the database, and breaks the moment two orders need to reference the same customer. Storing the single `customer_id` on each order is the whole trick.
+
+### Querying it
+
+```sql
+-- Every order for one customer
+SELECT order_id, total, placed_at
+FROM orders
+WHERE customer_id = 42;
+
+-- Each customer with their order count (customers with zero orders included)
+SELECT c.name, COUNT(o.order_id) AS order_count
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.customer_id
+GROUP BY c.customer_id, c.name;
+```
+
+<Callout variant="definition" title="Optional vs. mandatory">
+Whether the FK column is `NULL`-able decides if the "many" side *must* have a parent. `orders.customer_id NOT NULL` means every order belongs to a customer. Making it nullable would allow an order with no customer — an *optional* relationship. This is the difference between "0 or many" and "1 or many" on that side.
+</Callout>
+
+---
+
+## One-to-one (1:1)
+
+A special case of one-to-many where the "many" side is capped at one. Each row on either side matches at most one row on the other.
+
+> One **user** has one **profile**. One **profile** belongs to one **user**.
+
+### How it's built
+
+Put the foreign key on either table, then add a `UNIQUE` constraint to it. That constraint is the entire difference from 1:N — it stops the "many" side from ever holding more than one row per parent.
+
+```sql
+CREATE TABLE profiles (
+  profile_id  BIGINT PRIMARY KEY,
+  user_id     BIGINT NOT NULL UNIQUE REFERENCES users(user_id),
+  bio         TEXT,
+  avatar_url  TEXT
+);
+```
+
+### When you'd actually use it
+
+If the two tables are always one-to-one, why not merge them into a single table? Legitimate reasons to keep them apart:
+
+- **Splitting a wide table.** Move rarely-read columns (a long `bio`, serialized settings) out of the hot table so the common queries scan less data.
+- **Isolating sensitive or differently-governed data.** Payment details or PII in their own table with tighter access controls.
+- **Optional extension data.** A `subscriptions` row that only exists for users who have ever subscribed — present for some rows, absent for most.
+
+---
+
+## Many-to-many (M:N)
+
+Both sides are unbounded. A row here can match many rows there, *and vice versa*.
+
+> One **student** enrols in many **courses**. One **course** has many **students**.
+
+Other examples: products and orders (an order has many products; a product appears in many orders), tags and articles, actors and films, users and the groups they belong to.
+
+### How it's built
+
+A relational database has **no direct many-to-many**. You can't put a single FK on either side — `students.course_id` could only ever name one course. The solution is a third table, the **junction table** (also called a join table, associative table, link table, or bridge table), holding one row per pairing.
+
+```sql
+CREATE TABLE enrollments (
+  student_id   BIGINT NOT NULL REFERENCES students(student_id),
+  course_id    BIGINT NOT NULL REFERENCES courses(course_id),
+  grade        TEXT,
+  enrolled_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (student_id, course_id)
+);
+```
+
+Three things are doing the work here:
+
+1. **Two foreign keys**, one to each side. The junction table has a plain one-to-many relationship with `students` and another with `courses` — so a many-to-many is really just *two one-to-many relationships back to back*.
+2. **A composite primary key** `(student_id, course_id)`. It guarantees a given student–course pair appears at most once (no accidental double-enrolment) and indexes lookups by student.
+3. **Room for relationship attributes.** `grade` and `enrolled_at` describe the *pairing*, not the student and not the course, so this is the only table where they can live.
+
+### Querying it
+
+```sql
+-- Courses one student is taking
+SELECT co.title
+FROM enrollments e
+JOIN courses co ON co.course_id = e.course_id
+WHERE e.student_id = 7;
+
+-- Students in one course, with their grade
+SELECT s.name, e.grade
+FROM enrollments e
+JOIN students s ON s.student_id = e.student_id
+WHERE e.course_id = 101;
+
+-- Enrolment count per course
+SELECT co.title, COUNT(*) AS enrolled
+FROM courses co
+JOIN enrollments e ON e.course_id = co.course_id
+GROUP BY co.course_id, co.title;
+```
+
+<Callout variant="example" title="The junction table earns its keep">
+A junction table that started as "just the link" almost always grows attributes. `order_items` gains `quantity` and `unit_price_at_purchase`. `enrollments` gains `grade`. `group_members` gains `role` and `joined_at`. When you see columns like these, you're looking at a many-to-many whose relationship carries its own data — and the junction table is where that data belongs.
+</Callout>
+
+---
+
+## Recognising the cardinality
+
+Before writing any DDL, ask both directions explicitly and answer yes or no:
+
+| Question pair | Answers | Verdict |
+| --- | --- | --- |
+| Can one **customer** have many **orders**? / Can one **order** have many **customers**? | Yes / No | **1:N** — FK on `orders` |
+| Can one **student** have many **courses**? / Can one **course** have many **students**? | Yes / Yes | **M:N** — junction table |
+| Can one **user** have many **profiles**? / Can one **profile** have many **users**? | No / No | **1:1** — FK + `UNIQUE` |
+
+Two "no" answers → one-to-one. One "yes" → one-to-many, and the FK goes on the side that answered "yes" (the "many" side). Two "yes" answers → many-to-many, add a junction table.
+
+<Callout variant="warning" title="Cardinality is a business rule, not a fact of nature">
+"Can an order belong to more than one customer?" has no universal answer — it depends on the product. Split billing, transferable accounts, or household plans can turn a textbook 1:N into an M:N. Model the relationship your application actually needs, and revisit it when the requirements change: migrating 1:N → M:N later means creating a junction table and backfilling it, which is disruptive on a large, live table.
+</Callout>
+
+<Callout variant="warning" title="Array and JSON columns as a shortcut">
+Postgres arrays, `jsonb`, and similar types let you stuff `tag_ids` or `member_ids` directly into a row, appearing to skip the junction table. It can be the right call for small, read-mostly lists that you never query *from the other direction*. But you lose foreign-key enforcement, per-pair attributes, and efficient "which rows contain X" queries (unless you add a GIN index), and you've quietly violated 1NF. For anything that behaves like a real relationship, use the junction table.
+</Callout>
