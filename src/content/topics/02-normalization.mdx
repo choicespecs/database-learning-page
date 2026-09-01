@@ -3,7 +3,7 @@ title: "Normalization"
 category: "fundamentals"
 order: 2
 summary: "Structuring tables so each fact is stored exactly once, eliminating redundancy and the update anomalies it causes."
-tags: ["normalization", "1nf", "2nf", "3nf", "schema-design"]
+tags: ["normalization", "1nf", "2nf", "3nf", "denormalization", "schema-design"]
 ---
 
 import Callout from "../../components/Callout.astro";
@@ -18,21 +18,37 @@ Normal forms are a series of increasingly strict rules for what a well-structure
   <NormalizationDiagram client:visible />
 </FigurePanel>
 
+## The anomalies redundancy causes
+
+Picture one wide `orders` table where every row also carries the customer's name, email, and address, plus each product's name and price.
+
+- **Update anomaly.** A customer changes their email. It's copied onto 400 of their order rows. Miss one and the data now contradicts itself — which email is real?
+- **Insertion anomaly.** You want to add a new product to the catalogue, but the only place product data lives is on order rows. You can't list a product nobody has bought yet without inventing a fake order.
+- **Deletion anomaly.** A customer's only order is deleted for a refund. Their address disappeared with it — that fact only existed on that row.
+
+Normalization removes these by giving each fact one home.
+
+---
+
 ## First normal form (1NF)
 
-Every column must hold a single, atomic value — no repeating groups or lists crammed into one field. A table with a `products` column containing `"Widget x2, Gadget x1"` isn't queryable by product without parsing a string; splitting those into their own rows (one per order+product) fixes it.
+Every column must hold a single, atomic value — no repeating groups or lists crammed into one field.
+
+> A `products` column containing `"Widget x2, Gadget x1"` isn't queryable by product without parsing a string, can't be joined, and can't be constrained. Splitting those into their own rows (one per order + product) fixes it.
+
+Real-world 1NF violations you'll actually meet: a `phone_numbers` column holding `"555-1234 / 555-9999"`, a `tags` column holding `"red,sale,clearance"`, a `roles` column holding a JSON array of role IDs that other tables need to join against. (A JSON/array column is a *deliberate* choice sometimes — see the callout at the end — but as a stand-in for a real relationship it's a 1NF break.)
 
 ## Second normal form (2NF)
 
-Applies once a table has a *composite* primary key (like `order_id + product_id`). Every non-key column must depend on the **whole** key, not just part of it. If `product_name` and `price` only depend on `product_id` (not on `order_id`), they don't belong in the order-items table — they belong in their own `Products` table.
+Applies once a table has a *composite* primary key (like `order_id + product_id`). Every non-key column must depend on the **whole** key, not just part of it.
 
-<Callout variant="definition" title="Partial dependency">
-A partial dependency exists when a non-key column depends on only *part* of a composite primary key. It's the specific redundancy 2NF eliminates.
-</Callout>
+> In an `order_items(order_id, product_id, quantity, product_name, unit_weight)` table, `product_name` and `unit_weight` depend only on `product_id` — not on which order it's in. So they're duplicated across every order line for that product, and updating a product name means a sweep across `order_items`. They belong in a `products` table.
 
 ## Third normal form (3NF)
 
-Every non-key column must depend **only** on the primary key — not on another non-key column. If `customer_email` depends on `customer_id`, and `customer_id` merely happens to sit on the `orders` row, then `customer_email` has a *transitive* dependency on `order_id` (via `customer_id`) rather than a direct one. Pulling customer fields into their own `Customers` table removes it.
+Every non-key column must depend **only** on the primary key — not on another non-key column.
+
+> `orders(order_id, customer_id, customer_email, customer_tier)`. `customer_email` and `customer_tier` depend on `customer_id`, which is itself just a non-key column on `orders`. That's a *transitive* dependency. Pull customer fields into a `customers` table; `orders` keeps only `customer_id`.
 
 ```sql
 -- 3NF: orders only references a customer, it doesn't duplicate their details
@@ -41,10 +57,32 @@ FROM orders o
 JOIN customers c ON c.customer_id = o.customer_id;
 ```
 
-<Callout variant="warning" title="Normalization isn't free">
-Every normal form you add means another join at read time. Highly normalized schemas are great for write-heavy, consistency-sensitive systems (like billing) but can hurt read-heavy analytical workloads — which is exactly why data warehouses often deliberately denormalize.
+A quick test for 3NF: *if I know a row's value for column X, can I predict column Y without looking at the key?* If yes (email predicts tier, zip predicts city, `product_id` predicts `product_name`), Y is in the wrong table.
+
+<Callout variant="definition" title="Partial vs. transitive dependency">
+**Partial**: a non-key column depends on only *part* of a composite key — the redundancy 2NF removes. **Transitive**: a non-key column depends on *another non-key column* rather than the key directly — the redundancy 3NF removes.
+</Callout>
+
+---
+
+## Denormalization: doing it on purpose, and where
+
+Normalization optimizes for correct writes. Some workloads are dominated by reads that would need many joins, and deliberately storing a fact in two places — with a plan to keep the copies in sync — is the right call.
+
+> **Cached aggregates.** A `posts.comment_count` column instead of `SELECT COUNT(*)` on every page load. Kept correct with a trigger or an atomic `UPDATE posts SET comment_count = comment_count + 1` in the same transaction as the comment insert. Reddit-style sites live on this pattern.
+
+> **Point-in-time snapshots.** `order_items.unit_price_at_purchase` duplicates today's `products.price`. This is *not* a normalization violation — the price the customer paid is a genuinely different fact from the current price, and it must not change when the catalogue does.
+
+> **Read models / materialized views.** An analytics dashboard reads from a pre-joined, pre-aggregated table refreshed every few minutes, not from the live normalized tables. Postgres `MATERIALIZED VIEW`, or a separate reporting database.
+
+> **Star schema for warehouses.** OLAP systems deliberately flatten dimensions (a `dim_customer` table repeating region, segment, and tier on every row) so analysts write two-table joins instead of eight. Different workload, different rules.
+
+> **Search indexes.** A denormalized document per product pushed into Elasticsearch/OpenSearch, rebuilt from the source of truth. The relational tables stay normalized; the search copy is disposable.
+
+<Callout variant="warning" title="Normalization isn't free — and neither is denormalization">
+Every normal form you add means another join at read time. Highly normalized schemas suit write-heavy, consistency-sensitive systems (billing, inventory). But every denormalized copy is a second thing that can drift out of sync — only denormalize when a real, measured read cost justifies it, and make one place responsible for updating every copy.
 </Callout>
 
 <Callout variant="example" title="When to stop at a lower normal form">
-Many production schemas stop at a pragmatic 2NF or 3NF rather than chasing higher forms (BCNF, 4NF, 5NF) — the marginal redundancy those remove rarely justifies the extra joins for typical application workloads.
+Many production schemas stop at a pragmatic 3NF rather than chasing higher forms (BCNF, 4NF, 5NF) — the marginal redundancy those remove rarely justifies the extra joins for typical application workloads. Start normalized, denormalize the specific hot paths that profiling proves need it.
 </Callout>

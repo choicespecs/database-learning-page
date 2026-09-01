@@ -2,41 +2,85 @@
 title: "Partitioning"
 category: "scaling"
 order: 1
-summary: "Splitting a large dataset across many nodes so both its size and its query load can scale beyond a single machine."
-tags: ["partitioning", "sharding", "hotspots"]
+summary: "Splitting a large dataset into pieces — across nodes (sharding) or within one node — so size, write load, and query cost stay manageable."
+tags: ["partitioning", "sharding", "partition-key", "hotspots", "rebalancing"]
 ---
 
 import Callout from "../../components/Callout.astro";
 import FigurePanel from "../../components/FigurePanel.astro";
 import PartitioningDiagram from "../../components/diagrams/PartitioningDiagram.tsx";
 
-Partitioning (also called sharding) splits a large dataset into smaller pieces spread across many nodes, so both the data volume and the query load can scale horizontally. The core design question is: **given a key, which partition does it live on?** Get this wrong and some partitions become overloaded "hot" partitions while others sit nearly idle.
+Partitioning splits a large dataset into smaller pieces. The core design question is: **given a key, which partition does it live on?** Get this wrong and some partitions become overloaded "hot" partitions while others sit nearly idle.
 
 <FigurePanel number={4} caption="Key range vs. hash partitioning">
   <PartitioningDiagram client:visible />
 </FigurePanel>
 
+<Callout variant="definition" title="Two things called 'partitioning'">
+**Single-node partitioning** (e.g. Postgres declarative partitioning) splits one big table into sub-tables on the *same* server — mainly to make maintenance cheap (drop an old month instantly) and let the planner skip irrelevant sub-tables. **Sharding** spreads partitions across *different* servers to get past one machine's disk or CPU. The key-choice ideas below apply to both; the operational pain is mostly in sharding.
+</Callout>
+
+---
+
+## When you actually need it
+
+Most applications never should partition — a single well-indexed Postgres/MySQL instance handles far more than people assume (billions of rows, tens of thousands of writes/sec). Reach for it when you hit a real wall:
+
+> **The table won't fit.** A metrics table grows 500GB/month. No single disk or buffer pool keeps up; old data has to age out cleanly.
+
+> **Write throughput exceeds one node.** A ride-sharing app's `location_updates` take 200k writes/sec. One leader can't absorb that, and you can't just add read replicas because the bottleneck is writes.
+
+> **Data residency.** EU user data must physically stay in the EU. Partition by region so each shard lives in the right jurisdiction.
+
+> **Blast radius.** One noisy tenant shouldn't be able to degrade everyone. Separate shards contain the damage.
+
+---
+
 ## Key range partitioning
 
-Each partition owns a contiguous range of keys — like the volumes of a paper encyclopedia. This is great for range queries (`WHERE created_at BETWEEN ...` touches one or two partitions), but it's exactly what creates the hotspot in the diagram above: if keys are assigned in some naturally increasing order (timestamps, auto-incrementing IDs), every new write goes to whichever partition currently owns the "newest" range.
+Each partition owns a contiguous range of keys — like the volumes of a paper encyclopedia. Great for range queries (`WHERE created_at BETWEEN ...` touches one or two partitions), and it makes dropping old data free (`DROP` the January partition).
+
+But it's exactly what creates hotspots: if keys arrive in increasing order (timestamps, auto-increment IDs), **every new write goes to the one partition owning the newest range** while the rest are read-only. Time-series systems live with this by keeping the hot partition on the fastest hardware and rotating.
 
 ## Hash partitioning
 
-Run the key through a hash function first, then assign by hash value. This scatters keys evenly and eliminates hotspots from sequential keys — the tradeoff is that range queries no longer map to a contiguous set of partitions, since consecutive keys are now scattered essentially at random.
+Run the key through a hash function first, then assign by hash value. This scatters keys evenly and kills the sequential-write hotspot — the trade-off is that range queries no longer map to a contiguous set of partitions, so `created_at BETWEEN` becomes a scatter/gather across every partition.
 
 ```python
 def partition_for_key(key: str, partition_count: int) -> int:
     return hash(key) % partition_count
 ```
 
-<Callout variant="definition" title="Rebalancing">
-Whenever nodes are added or removed, partitions have to move to keep load even — this is **rebalancing**. Naive `hash(key) % node_count` is a trap: adding one node changes the mod result for almost every key, forcing a near-total data reshuffle. Real systems use a fixed, larger number of partitions than nodes (so partitions move between nodes without changing which partition a key hashes to) or consistent hashing.
+---
+
+## Choosing the partition key: worked examples
+
+| System | Good partition key | Why |
+| --- | --- | --- |
+| Team chat (Slack-like) | `workspace_id` | Every query is already scoped to one workspace; a workspace's data stays co-located, so channel lists and searches hit one shard. |
+| Multi-tenant SaaS | `tenant_id` | Natural isolation boundary; a tenant's reports never fan out. Watch for whale tenants (below). |
+| Time-series / metrics | time range (`day` or `hour`) | Old partitions drop instantly; queries are almost always "recent window". Accept the write hotspot on the current partition. |
+| Social feed | `user_id` (hashed) | "My posts", "my timeline", "my followers" all key on one user; hashing spreads load evenly. |
+| E-commerce orders | `customer_id` (hashed) | "My order history" is the dominant query. Cross-customer analytics goes to a warehouse, not this store. |
+
+<Callout variant="warning" title="The celebrity / whale problem">
+Partitioning by `user_id` works until one user is Taylor Swift and her shard gets 1000× the traffic. Partitioning by `tenant_id` works until one customer is 40% of your data. Fixes: a **compound key** that splits the hot entity further (`(user_id, post_bucket)`), routing known-huge tenants to dedicated shards, or handling the top-N hot keys in a separate cache/path entirely. There is no partition key that has no pathological case — you're choosing which case you can live with.
 </Callout>
 
-## Request routing
+---
 
-Once data is scattered across nodes, a request for a given key has to reach the right one. Common approaches: a routing tier that tracks partition ownership, gossip protocols where any node can forward a request to the right owner, or a smart client that caches the partition map itself.
+## Queries that fight the partition scheme
 
-<Callout variant="warning" title="Secondary indexes complicate partitioning">
-Partitioning by primary key is straightforward. But a query filtering on a *different* column (a secondary index) either has to be scattered across every partition (a "scatter/gather" query) or requires maintaining a separate, globally partitioned index — both add real operational complexity.
+> **Cross-partition search.** "Find every message containing 'invoice' across all my channels" when partitioned by channel means querying every channel's shard and merging results — slow and fan-out-heavy. A separate search index (partitioned differently, or not at all) usually owns this.
+
+> **Secondary-index queries.** You partitioned `orders` by `customer_id`, but the fulfilment team queries by `warehouse_id`. That query either scatters across every shard or needs a **separate global index** partitioned by `warehouse_id` and kept in sync — real added complexity.
+
+> **Joins across partitions.** Joining two tables partitioned on different keys means shipping data between nodes. Systems that shard well tend to co-locate related data under the *same* key (all of a tenant's tables sharded by `tenant_id`).
+
+<Callout variant="definition" title="Rebalancing">
+When nodes are added or removed, partitions have to move to keep load even. Naive `hash(key) % node_count` is a trap: adding one node changes the result for almost every key, forcing a near-total reshuffle. Real systems use a **fixed, larger number of partitions than nodes** (partitions move between nodes without any key changing partition) or **consistent hashing** (only keys near the new node move).
+</Callout>
+
+<Callout variant="example" title="Request routing">
+Once data is scattered, a request has to reach the right node. Three common approaches: a **routing tier** that owns the partition map (Vitess, a proxy), **gossip** where any node forwards to the right owner (Cassandra), or a **smart client** that caches the map and connects directly. Whatever routes, the partition map itself must stay consistent as rebalancing moves partitions around.
 </Callout>

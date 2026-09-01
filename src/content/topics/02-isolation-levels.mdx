@@ -3,7 +3,7 @@ title: "Isolation Levels"
 category: "transactions-and-consistency"
 order: 2
 summary: "How strictly the database hides concurrent transactions from each other — stricter isolation prevents more anomalies at the cost of throughput."
-tags: ["isolation", "concurrency", "dirty-read", "serializable"]
+tags: ["isolation", "concurrency", "dirty-read", "lost-update", "write-skew", "serializable"]
 ---
 
 import Callout from "../../components/Callout.astro";
@@ -16,27 +16,121 @@ Perfect isolation means every transaction behaves as if it ran completely alone.
   <IsolationLevelDiagram client:visible />
 </FigurePanel>
 
-## The anomalies, concretely
+## The four standard levels
 
-- **Dirty read** — reading a row another transaction has written but not yet committed. If that transaction rolls back, you read a value that never really existed.
-- **Non-repeatable read** — reading the same row twice in one transaction and getting different values, because another transaction committed a change in between.
-- **Phantom read** — re-running the same filtered query twice and getting a different *set of rows*, because another transaction inserted or deleted a matching row in between.
+| Level | Dirty read | Non-repeatable read | Phantom | Lost update / write skew |
+| --- | --- | --- | --- | --- |
+| Read Uncommitted | possible | possible | possible | possible |
+| Read Committed | prevented | possible | possible | possible |
+| Repeatable Read | prevented | prevented | possible\* | write skew still possible |
+| Serializable | prevented | prevented | prevented | prevented |
+
+\* Postgres and MySQL/InnoDB both prevent phantoms at Repeatable Read, which is stricter than the ANSI standard requires.
+
+---
+
+## The anomalies, with a scenario for each
+
+### Dirty read — reading uncommitted data
+
+> A nightly revenue report runs `SELECT SUM(amount) FROM payments`. A large refund transaction is mid-flight: it has written a `-5000` row but not committed. The report picks it up, emails a number to finance, and then the refund transaction rolls back. The report was based on a value that never existed.
+
+Prevented at Read Committed and above — which is why essentially no one runs Read Uncommitted.
+
+### Non-repeatable read — a row changes under you
+
+> A billing job reads a subscription's `plan_price` ($10), does some work, then reads it again to compute proration and gets $20 because the customer upgraded in between. The two halves of the calculation used different prices.
+
+Prevented at Repeatable Read: within one transaction, a row you've read keeps the value it had.
+
+### Phantom read — the set of matching rows changes
+
+> A transaction runs `SELECT COUNT(*) FROM bookings WHERE room_id = 5 AND date = '2026-07-01'`, sees `0`, and inserts a booking. Between the count and the insert, another transaction inserted a booking for the same room and date. Now there are two — the row it was checking for didn't exist when it looked, so the check passed.
+
+### Lost update — two read-modify-write cycles collide
+
+> Two support agents both open ticket #900, which has `note_count = 4`. Each app reads `4`, adds a note, writes back `5`. Two notes were added; the count says `5`. One update was silently lost.
+
+### Write skew — each transaction is fine alone, together they break an invariant
+
+> The rule: *at least one doctor must be on call.* Two doctors are on call. Both simultaneously request to go off call. Each transaction checks "is there another doctor still on call?" — sees the other one — and proceeds. Now zero doctors are on call. Neither transaction violated the rule *as it saw the data*, but the combined result does.
+
+Write skew is the anomaly Repeatable Read/Snapshot isolation does **not** stop. Only Serializable does.
+
+---
+
+## The practical patterns for fixing each
+
+### Atomic write — let the database do the read-modify-write
+
+Best fix for lost updates when you're just incrementing/decrementing:
 
 ```sql
-BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
-SELECT * FROM accounts WHERE balance < 0;
--- ... application logic ...
+-- Not: read qty, subtract in app, write back
+UPDATE inventory SET qty = qty - 1
+WHERE sku = 'ABC-123' AND qty >= 1;
+-- rows affected = 0  → there was no stock; handle it
+```
+
+### Pessimistic lock — `SELECT ... FOR UPDATE`
+
+When you must read a row, make a decision in app code, then write:
+
+```sql
+BEGIN;
+SELECT seats_left FROM events WHERE id = 7 FOR UPDATE;  -- locks the row
+-- app checks seats_left > 0
+UPDATE events SET seats_left = seats_left - 1 WHERE id = 7;
+INSERT INTO tickets (event_id, user_id) VALUES (7, 42);
 COMMIT;
 ```
 
+Other transactions block on the `FOR UPDATE` until you commit. Good for hot single rows (ticket sales, inventory); can serialize traffic if the locked row is very popular.
+
+### Optimistic lock — a `version` column
+
+Better when conflicts are rare and you don't want to hold locks (e.g. a user editing a form for two minutes):
+
+```sql
+UPDATE documents
+SET body = $newbody, version = version + 1
+WHERE id = $id AND version = $version_the_user_loaded;
+-- rows affected = 0  → someone else saved first; show a merge/conflict UI
+```
+
+### Serializable + retry loop
+
+When the invariant spans multiple rows (the on-call doctors case), no single-row lock helps. Run the transaction at `SERIALIZABLE` and retry on serialization failure:
+
+```sql
+BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+SELECT COUNT(*) FROM doctors WHERE on_call = true AND shift_id = 5;
+-- if count > 1, allow this doctor to go off call
+UPDATE doctors SET on_call = false WHERE id = 42;
+COMMIT;  -- may fail with a serialization error → catch it and retry the whole block
+```
+
+---
+
+## Choosing a level per feature
+
+| Feature | Reasonable choice |
+| --- | --- |
+| Render a page, list results, most reads | Read Committed (the default) |
+| Increment a counter, decrement stock | Read Committed + atomic `UPDATE ... WHERE` |
+| Sell a limited resource (tickets, seats) | Read Committed + `SELECT ... FOR UPDATE` on the row |
+| User edits an entity over a long form | Read Committed + optimistic `version` column |
+| Multi-row financial invariant, scheduling, budgets | Serializable + bounded retry |
+| Consistent multi-table report / export | Repeatable Read (stable snapshot for the whole run) |
+
 <Callout variant="definition" title="Why not always use Serializable?">
-Serializable isolation is the only level that prevents every anomaly, but implementations enforce it either with heavy locking or by detecting conflicts and aborting/retrying transactions — both reduce throughput under high concurrency. Most applications default to Read Committed and reach for stronger isolation only where correctness genuinely depends on it (e.g. financial balances).
+Serializable isolation is the only level that prevents every anomaly, but implementations enforce it either with heavy locking or by detecting conflicts and aborting/retrying transactions — both reduce throughput under high concurrency, and the app *must* have retry logic. Most applications default to Read Committed and reach for stronger isolation only where correctness genuinely depends on it.
 </Callout>
 
 <Callout variant="warning" title="Defaults vary by database">
-PostgreSQL defaults to Read Committed. MySQL's InnoDB defaults to Repeatable Read — and its implementation of Repeatable Read actually prevents phantom reads too (via next-key locking), which is stricter than the ANSI SQL standard technically requires. Always check your specific database's docs rather than assuming the standard table applies exactly.
+PostgreSQL defaults to Read Committed. MySQL's InnoDB defaults to Repeatable Read — and its implementation prevents phantom reads too (via next-key locking), stricter than ANSI requires. Oracle's "Serializable" is actually snapshot isolation and still permits write skew. Always check your specific database's docs rather than assuming the standard table applies exactly.
 </Callout>
 
 <Callout variant="example" title="A concrete non-repeatable read">
-Transaction A reads a `balance` of `100`. Transaction B updates it to `50` and commits. Transaction A reads `balance` again in the *same* transaction and now sees `50` — the same row gave two different answers within one transaction.
+Transaction A reads a `balance` of `100`. Transaction B updates it to `50` and commits. Transaction A reads `balance` again in the *same* transaction and now sees `50` — the same row gave two different answers within one transaction. At Repeatable Read, A would keep seeing `100` until it commits.
 </Callout>

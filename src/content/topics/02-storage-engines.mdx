@@ -3,7 +3,7 @@ title: "Storage Engines"
 category: "storage-and-indexing"
 order: 2
 summary: "How a database actually lays data out on disk — the two dominant designs are B-trees and LSM-trees, and they make opposite trade-offs."
-tags: ["storage-engines", "b-tree", "lsm-tree", "compaction"]
+tags: ["storage-engines", "b-tree", "lsm-tree", "compaction", "write-amplification"]
 ---
 
 import Callout from "../../components/Callout.astro";
@@ -18,25 +18,53 @@ An index tells you *what* structure makes lookups fast; a storage engine decides
 
 ## B-trees: update in place
 
-A B-tree storage engine finds the exact on-disk page a key belongs on and overwrites it directly. This keeps reads simple — there's always exactly one, current copy of each key — but writes involve random I/O: the page being updated could be anywhere on disk. Most traditional relational databases (PostgreSQL, MySQL/InnoDB, SQLite) default to this design.
+A B-tree storage engine finds the exact on-disk page a key belongs on and overwrites it directly. Reads are simple — there's always exactly one, current copy of each key, reachable in ~4–5 page reads. Writes involve **random I/O**: the page being updated could be anywhere on disk, and a small update still rewrites a whole page (plus a WAL entry).
+
+**Databases:** PostgreSQL, MySQL/InnoDB, SQLite, SQL Server, Oracle — essentially every traditional OLTP relational database.
 
 ## LSM-trees: append, then merge
 
-An LSM-tree (Log-Structured Merge-tree) never updates a page in place. Writes are appended to an in-memory **memtable**; once that fills up, it's flushed to disk as an immutable, sorted **SSTable**. A background **compaction** process later merges SSTables together, discarding overwritten or deleted keys. Databases like Cassandra, RocksDB, and LevelDB use this design.
+An LSM-tree (Log-Structured Merge-tree) never updates a page in place. Writes append to an in-memory **memtable**; when it fills, it's flushed to disk as an immutable, sorted **SSTable**. A background **compaction** process merges SSTables, discarding overwritten and deleted keys. A read may have to check the memtable and several SSTables (newest first) to find the current value — helped by per-SSTable **Bloom filters** that cheaply rule out "this key isn't here".
+
+**Databases:** Cassandra, ScyllaDB, RocksDB / LevelDB, MyRocks (RocksDB under MySQL), TiKV (TiDB), HBase, InfluxDB, and Kafka Streams / Flink state stores.
 
 <Callout variant="definition" title="Write amplification vs. read amplification">
-B-trees have low read amplification (one page has the current value) but can have high write amplification for small updates. LSM-trees have very low write amplification (sequential appends) but higher read amplification — a read may need to check the memtable and several SSTables before finding the most recent version of a key.
+**Write amplification** — bytes actually written to disk per byte of logical data. B-trees: high for small random updates (full page + WAL). LSM: low at ingest (sequential appends) but compaction re-writes data several times over its life. **Read amplification** — pages read per logical read. B-trees: low (one page has the value). LSM: higher (memtable + N SSTables, minus what Bloom filters skip).
 </Callout>
+
+---
+
+## Which engine for which workload
+
+> **Metrics, logs, event sourcing, IoT ingestion, time-series, a write-heavy queue** — LSM. The workload is "append enormous volume, rarely update, read recent ranges". Sequential writes and cheap ingest are exactly what LSM is built for. This is why Cassandra and InfluxDB dominate observability and sensor data.
+
+> **A typical web/OLTP app** — user accounts, orders, inventory, lots of point reads and in-place updates, latency-sensitive — B-tree. Predictable single-page reads and no compaction to fall behind. Postgres/InnoDB is the safe default and you should need a specific reason to leave it.
+
+> **Very high sustained write rate on commodity SSDs, willing to tune** — LSM (often MyRocks or RocksDB directly). Companies have migrated large MySQL fleets from InnoDB to MyRocks specifically to cut write amplification and fit more data per node.
+
+> **Analytics / aggregations over huge scans** — neither; that's a **column store** (ClickHouse, DuckDB, Parquet, Redshift, BigQuery). It stores each column contiguously so a `SUM(amount)` reads only that column. Worth knowing this third family exists.
+
+---
+
+## The operational gotchas
+
+<Callout variant="warning" title="Compaction is not optional overhead">
+If compaction falls behind a write-heavy LSM workload, SSTables pile up, every read checks more of them, and you hit a **sudden latency cliff**. Compaction also competes with live traffic for disk I/O and CPU. Running an LSM store at high write volume means actively watching compaction backlog and pending-compaction bytes.
+</Callout>
+
+> **Tombstones (LSM).** A delete isn't a delete — it writes a *tombstone* marker that shadows the key until compaction removes it. Cassandra anti-pattern: a queue table where rows are inserted and quickly deleted accumulates millions of tombstones, and a range scan has to read through all of them. `SELECT`s time out on a table that looks empty.
+
+> **Bloat and vacuum (B-tree / Postgres).** MVCC keeps old row versions until `VACUUM` reclaims them. A table with heavy `UPDATE`/`DELETE` churn and vacuum not keeping up grows on disk and indexes bloat, slowly degrading every query.
+
+> **SSD endurance.** Both engines wear flash, but write amplification directly shortens drive life. On write-heavy fleets this is a real hardware-cost line item, and a reason teams care about the amplification numbers.
 
 ```sql
 -- Same INSERT, very different disk behavior underneath depending on engine:
 INSERT INTO events (id, payload) VALUES (42, '{"type": "click"}');
+-- B-tree: locate page for key 42, modify in place, WAL.
+-- LSM:    append to memtable; flush + compact later.
 ```
 
-<Callout variant="warning" title="Compaction is not optional overhead">
-If compaction falls behind a write-heavy workload, an LSM-tree accumulates more and more SSTables, and every read has to check more of them — a common cause of the "sudden latency cliff" LSM-based systems can hit under sustained heavy writes.
-</Callout>
-
-<Callout variant="example" title="Why this matters for workload choice">
-Write-heavy, append-mostly workloads (metrics, logs, event streams) tend to favor LSM-trees for their fast sequential writes. Read-heavy, update-heavy workloads (typical OLTP applications) often favor B-trees for their predictable, single-page reads.
+<Callout variant="example" title="You usually don't pick the engine directly — you pick the database">
+Application code is the same SQL either way. The engine choice is upstream: it's why you'd choose Cassandra over Postgres for a telemetry pipeline, or evaluate MyRocks for a write-bound MySQL shard. A few databases let you choose per-table (MySQL's `ENGINE=`, MongoDB's storage engine setting), but for most teams the engine is a property of the database they've already chosen for other reasons.
 </Callout>
